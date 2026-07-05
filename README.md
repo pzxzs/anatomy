@@ -29,13 +29,64 @@ cloud folder and regenerate them from the script on each computer.
 
 ## Multi-computer workflow
 
-Use a private GitHub repository for scripts and settings only:
+Use GitHub as the source of truth for scripts and settings only:
 
 - `scripts/mask-vmra.js`
 - `package.json`
 - `package-lock.json`
 - `.gitignore`
 - this README
+
+### Starting on another computer
+
+```powershell
+git clone https://github.com/pzxzs/anatomy.git
+cd anatomy
+npm install
+```
+
+Put the source PDF in the default location:
+
+```text
+C:/Users/Jeong/Desktop/25. 01. VMRA (2025).pdf
+```
+
+If the PDF is somewhere else, pass the path explicitly:
+
+```powershell
+node scripts/mask-vmra.js --chapter back --scale 3 --previews --input "D:/path/to/25. 01. VMRA (2025).pdf"
+```
+
+Then generate the Back chapter:
+
+```powershell
+npm run mask:back
+```
+
+### Before continuing work
+
+Always pull the latest script changes first:
+
+```powershell
+git pull
+```
+
+Regenerate outputs locally after pulling. Do not rely on `output/` being present
+in Git because generated PDFs are intentionally ignored.
+
+### After changing scripts or settings
+
+Commit and push only workflow files:
+
+```powershell
+git status
+git add README.md package.json package-lock.json scripts/mask-vmra.js
+git commit -m "Describe the workflow change"
+git push
+```
+
+Do not add source PDFs, generated PDFs, `output/`, `work/`, `node_modules/`, or
+`.tesseract-cache/`.
 
 Do not keep chapter progress only in a local file. Track progress in a remote source of truth, such as a private GitHub Issue or Project checklist:
 
