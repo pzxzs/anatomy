@@ -1,1 +1,41 @@
-# anatomy
+# VMRA masking workflow
+
+This workspace contains a reusable selective-blank script for the VMRA anatomy PDF.
+It leaves sentence context visible and masks key anatomy terms only.
+
+## Run
+
+```powershell
+npm install
+npm run mask:back
+```
+
+Default source PDF:
+
+```text
+C:/Users/Jeong/Desktop/25. 01. VMRA (2025).pdf
+```
+
+Outputs are written to `output/back/` and are intentionally ignored by Git.
+For the Back chapter, the main outputs are:
+
+- `VMRA_2025_1_Back_selective_blanks_chapter.pdf`
+- `VMRA_2025_1_Back_selective_blanks_figures.pdf`
+
+## Multi-computer workflow
+
+Use a private GitHub repository for scripts and settings only:
+
+- `scripts/mask-vmra.js`
+- `package.json`
+- `package-lock.json`
+- `.gitignore`
+- this README
+
+Do not keep chapter progress only in a local file. Track progress in a remote source of truth, such as a private GitHub Issue or Project checklist:
+
+- `[x] 1. Back`
+- `[ ] 2. Upper limb`
+- `[ ] 3. Head and neck`
+
+Keep copyrighted source PDFs and generated PDFs in a private cloud folder such as OneDrive, Google Drive, Dropbox, or GitHub Releases in a private repo. Git LFS can work, but it is less convenient for large generated PDFs and has quota limits.
