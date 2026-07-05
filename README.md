@@ -1,7 +1,9 @@
 # VMRA masking workflow
 
 This workspace contains a reusable selective-blank script for the VMRA anatomy PDF.
-It leaves sentence context visible and masks key anatomy terms only.
+It leaves sentence context visible and masks key anatomy terms in body text.
+Inside anatomical figures, it masks figure labels/text more broadly.
+Comic panels are detected and left unchanged.
 
 ## Run
 
@@ -21,6 +23,9 @@ For the Back chapter, the main outputs are:
 
 - `VMRA_2025_1_Back_selective_blanks_chapter.pdf`
 - `VMRA_2025_1_Back_selective_blanks_figures.pdf`
+
+The script does not commit source PDFs or generated PDFs. Keep those in a private
+cloud folder and regenerate them from the script on each computer.
 
 ## Multi-computer workflow
 

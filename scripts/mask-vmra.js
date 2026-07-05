@@ -2,8 +2,6 @@ const fs = require('fs');
 const path = require('path');
 const { createCanvas } = require('@napi-rs/canvas');
 const { PDFDocument } = require('pdf-lib');
-const { createWorker, PSM } = require('tesseract.js');
-const eng = require('@tesseract.js-data/eng');
 
 const DEFAULT_INPUT = 'C:/Users/Jeong/Desktop/25. 01. VMRA (2025).pdf';
 const CHAPTERS = {
@@ -215,7 +213,12 @@ const KEY_WORDS = new Set([
   'ventral',
 ]);
 
-const KEY_SINGLE_OCR_LABELS = new Set(['A', 'D', 'P']);
+const MEASURE_CTX = createCanvas(1, 1).getContext('2d');
+
+function measureTextWidth(text, fontPx) {
+  MEASURE_CTX.font = `${Math.max(1, fontPx)}px Arial`;
+  return MEASURE_CTX.measureText(text).width || String(text || '').length || 1;
+}
 
 function canonicalWord(value) {
   let word = String(value || '')
@@ -262,12 +265,11 @@ function rawCore(value) {
   return String(value || '').replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
 }
 
-function isImportantToken(token, source) {
+function isImportantToken(token) {
   const raw = rawCore(token.raw);
   const key = token.key;
   if (!key) return false;
   if (KEY_WORDS.has(key)) return true;
-  if (source === 'ocr' && KEY_SINGLE_OCR_LABELS.has(raw)) return true;
   if (/^(CN|TN|LN|SN|CV|TV|LV|SV)\d+/i.test(raw)) return true;
   if (/^R\d+/i.test(raw)) return true;
   if (/^XI$/i.test(raw)) return true;
@@ -275,7 +277,7 @@ function isImportantToken(token, source) {
   return false;
 }
 
-function selectImportantBoxes(tokens, source) {
+function selectImportantBoxes(tokens) {
   const selected = new Array(tokens.length).fill(false);
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -295,7 +297,7 @@ function selectImportantBoxes(tokens, source) {
   }
 
   for (let i = 0; i < tokens.length; i += 1) {
-    if (isImportantToken(tokens[i], source)) selected[i] = true;
+    if (isImportantToken(tokens[i])) selected[i] = true;
   }
 
   return tokens.filter((_, index) => selected[index]).map((token) => token.box);
@@ -347,6 +349,15 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
+function clearPngFiles(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir)) {
+    if (entry.toLowerCase().endsWith('.png')) {
+      fs.unlinkSync(path.join(dir, entry));
+    }
+  }
+}
+
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -383,6 +394,27 @@ function expandBox(box, pad, maxWidth = Infinity, maxHeight = Infinity) {
   return normalizeBox(box, maxWidth, maxHeight, pad);
 }
 
+function expandBoxXY(box, xPad, yPad, maxWidth = Infinity, maxHeight = Infinity) {
+  return normalizeBox({
+    x: box.x - xPad,
+    y: box.y - yPad,
+    w: box.w + xPad * 2,
+    h: box.h + yPad * 2,
+  }, maxWidth, maxHeight);
+}
+
+function constrainBoxToPageColumn(box, maxWidth, maxHeight, scale) {
+  const midpoint = maxWidth / 2;
+  const gutter = 10 * scale;
+  const center = boxCenter(box);
+  if (center.x < midpoint) {
+    const right = Math.min(box.x + box.w, midpoint - gutter);
+    return normalizeBox({ x: box.x, y: box.y, w: right - box.x, h: box.h }, maxWidth, maxHeight);
+  }
+  const left = Math.max(box.x, midpoint + gutter);
+  return normalizeBox({ x: left, y: box.y, w: box.x + box.w - left, h: box.h }, maxWidth, maxHeight);
+}
+
 function boxDistance(a, b) {
   const dx = Math.max(0, Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w)));
   const dy = Math.max(0, Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h)));
@@ -403,6 +435,29 @@ function overlapsAny(box, boxes, threshold = 0.35) {
   return boxes.some((other) => overlapRatio(box, other) >= threshold);
 }
 
+function boxCenter(box) {
+  return {
+    x: box.x + box.w / 2,
+    y: box.y + box.h / 2,
+  };
+}
+
+function containsPoint(box, point) {
+  return point.x >= box.x
+    && point.x <= box.x + box.w
+    && point.y >= box.y
+    && point.y <= box.y + box.h;
+}
+
+function centerInsideAny(box, boxes) {
+  const center = boxCenter(box);
+  return boxes.some((other) => containsPoint(other, center));
+}
+
+function intersectsAny(box, boxes) {
+  return boxes.some((other) => intersects(box, other));
+}
+
 function splitPdfTextItem(item, viewport, canvasWidth, canvasHeight, scale, pad) {
   const text = item.str || '';
   const pageHeight = viewport.height / scale;
@@ -412,14 +467,16 @@ function splitPdfTextItem(item, viewport, canvasWidth, canvasHeight, scale, pad)
   const h = item.height * scale;
   const tokens = [];
 
-  if (!text.trim() || w <= 0 || h <= 0 || item.height > 14) return tokens;
+  if (!text.trim() || w <= 0 || h <= 0 || item.height >= 13) return tokens;
 
   const matches = [...text.matchAll(/\S+/g)];
+  const measuredLineWidth = measureTextWidth(text, h);
+  const widthScale = w / Math.max(1, measuredLineWidth);
   for (const match of matches) {
     const raw = match[0];
     const start = match.index || 0;
-    const tokenWidth = (raw.length / Math.max(1, text.length)) * w;
-    const tokenX = x + (start / Math.max(1, text.length)) * w;
+    const tokenX = x + measureTextWidth(text.slice(0, start), h) * widthScale;
+    const tokenWidth = measureTextWidth(raw, h) * widthScale;
     const box = normalizeBox({ x: tokenX, y, w: tokenWidth, h }, canvasWidth, canvasHeight, pad);
     tokens.push({ raw, key: canonicalKey(raw), box });
   }
@@ -427,76 +484,31 @@ function splitPdfTextItem(item, viewport, canvasWidth, canvasHeight, scale, pad)
   return tokens;
 }
 
-function parseTsvTokens(tsv, width, height, pad, excludeBoxes = []) {
-  const rows = String(tsv || '').split(/\r?\n/).slice(1)
-    .map((line) => line.split('\t'))
-    .filter((cols) => cols.length >= 12);
+function pdfTextItemBox(item, viewport, canvasWidth, canvasHeight, scale, pad) {
+  const text = item.str || '';
+  const pageHeight = viewport.height / scale;
+  const x = item.transform[4] * scale;
+  const y = (pageHeight - item.transform[5] - item.height) * scale;
+  const w = item.width * scale;
+  const h = item.height * scale;
 
-  const tokens = [];
-
-  for (const cols of rows) {
-    const level = Number(cols[0]);
-    const box = {
-      x: Number(cols[6]),
-      y: Number(cols[7]),
-      w: Number(cols[8]),
-      h: Number(cols[9]),
-    };
-    const text = cols.slice(11).join('\t').trim();
-
-    if (!Number.isFinite(box.x + box.y + box.w + box.h) || box.w <= 0 || box.h <= 0) continue;
-
-    if (level === 5 && text) {
-      const cleanText = text.replace(/[^\p{L}\p{N}]+/gu, '');
-      if (cleanText || text.length > 1) {
-        const normalized = normalizeBox(box, width, height, pad);
-        if (!overlapsAny(normalized, excludeBoxes)) {
-          tokens.push({ raw: text, key: canonicalKey(text), box: normalized });
-        }
-      }
-    }
-  }
-
-  return tokens;
-}
-
-function parseBoxOutputTokens(boxOutput, width, height, pad, scale, excludeBoxes = []) {
-  const tokens = [];
-  const maxCharWidth = 12 * scale;
-  const maxCharHeight = 13 * scale;
-  for (const line of String(boxOutput || '').split(/\r?\n/)) {
-    const cols = line.trim().split(/\s+/);
-    if (cols.length < 6) continue;
-    const text = cols[0];
-    if (!/^[A-Za-z0-9]$/.test(text)) continue;
-
-    const left = Number(cols[1]);
-    const bottom = Number(cols[2]);
-    const right = Number(cols[3]);
-    const top = Number(cols[4]);
-    if (!Number.isFinite(left + bottom + right + top)) continue;
-
-    const w = right - left;
-    const h = top - bottom;
-    if (w <= 0 || h <= 0 || w > maxCharWidth || h > maxCharHeight) continue;
-
-    const normalized = normalizeBox({ x: left, y: height - top, w, h }, width, height, pad);
-    if (!overlapsAny(normalized, excludeBoxes)) {
-      tokens.push({ raw: text, key: canonicalKey(text), box: normalized });
-    }
-  }
-  return tokens;
+  if (!text.trim() || w <= 0 || h <= 0 || item.height >= 13) return null;
+  return normalizeBox({ x, y, w, h }, canvasWidth, canvasHeight, pad);
 }
 
 async function getPdfTextBoxes(page, viewport, canvasWidth, canvasHeight, scale, pad) {
   const textContent = await page.getTextContent();
   const tokens = [];
+  const lineBoxes = [];
   for (const item of textContent.items) {
+    const itemBox = pdfTextItemBox(item, viewport, canvasWidth, canvasHeight, scale, pad);
+    if (itemBox) lineBoxes.push(itemBox);
     tokens.push(...splitPdfTextItem(item, viewport, canvasWidth, canvasHeight, scale, pad));
   }
   return {
     allBoxes: tokens.map((token) => token.box),
-    selectedBoxes: selectImportantBoxes(tokens, 'pdf'),
+    lineBoxes,
+    selectedBoxes: selectImportantBoxes(tokens),
   };
 }
 
@@ -532,6 +544,15 @@ function applyMasks(ctx, boxes) {
     ctx.fillRect(box.x, box.y, box.w, box.h);
   }
   ctx.restore();
+}
+
+function cloneCanvas(source) {
+  const canvas = createCanvas(source.width, source.height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0);
+  return canvas;
 }
 
 function isInk(data, offset) {
@@ -603,6 +624,79 @@ function findGraphicComponents(canvas, scale) {
   return components;
 }
 
+function isColorInk(data, offset) {
+  const r = data[offset];
+  const g = data[offset + 1];
+  const b = data[offset + 2];
+  const a = data[offset + 3];
+  if (a < 32) return false;
+  const min = Math.min(r, g, b);
+  const max = Math.max(r, g, b);
+  return max - min > 34 && max < 248 && min < 246;
+}
+
+function findColorComponents(canvas, scale) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const data = canvas.getContext('2d').getImageData(0, 0, width, height).data;
+  const visited = new Uint8Array(width * height);
+  const components = [];
+  const stack = [];
+  const minPixels = Math.max(18, Math.round(12 * scale * scale));
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const start = y * width + x;
+      if (visited[start] || !isColorInk(data, start * 4)) continue;
+
+      visited[start] = 1;
+      stack.length = 0;
+      stack.push(start);
+      let count = 0;
+      let minX = x;
+      let minY = y;
+      let maxX = x;
+      let maxY = y;
+
+      while (stack.length) {
+        const idx = stack.pop();
+        const px = idx % width;
+        const py = Math.floor(idx / width);
+        count += 1;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+
+        for (let yy = py - 1; yy <= py + 1; yy += 1) {
+          if (yy < 0 || yy >= height) continue;
+          for (let xx = px - 1; xx <= px + 1; xx += 1) {
+            if (xx < 0 || xx >= width) continue;
+            const next = yy * width + xx;
+            if (visited[next] || !isColorInk(data, next * 4)) continue;
+            visited[next] = 1;
+            stack.push(next);
+          }
+        }
+      }
+
+      const w = maxX - minX + 1;
+      const h = maxY - minY + 1;
+      if (count < minPixels) continue;
+      if (w < 3 * scale && h < 3 * scale) continue;
+      components.push({ x: minX, y: minY, w, h, count });
+    }
+  }
+
+  return components;
+}
+
+function findColorBoxes(canvas, scale) {
+  const boxes = findColorComponents(canvas, scale)
+    .map((component) => expandBox(component, 4 * scale, canvas.width, canvas.height));
+  return mergeNearbyBoxes(boxes, canvas.width, canvas.height, 22 * scale);
+}
+
 function findTinyGlyphBoxes(canvas, scale) {
   const components = findGraphicComponents(canvas, scale);
   const boxes = [];
@@ -620,32 +714,40 @@ function findTinyGlyphBoxes(canvas, scale) {
   return boxes;
 }
 
-function findFigureBoxes(canvas, maskBoxes, scale) {
+function findFigureBoxes(canvas, maskBoxes, scale, options = {}) {
   const width = canvas.width;
   const height = canvas.height;
+  const mergeGap = (options.mergeGap ?? 82) * scale;
+  const textAttachGap = (options.textAttachGap ?? 24) * scale;
+  const textMaxWidth = (options.textMaxWidth ?? 190) * scale;
+  const textMaxHeight = (options.textMaxHeight ?? 20) * scale;
+  const boxPad = (options.pad ?? 10) * scale;
   const components = findGraphicComponents(canvas, scale);
   const filtered = components.filter((component) => {
+    if (component.w < 10 * scale && component.h > 400 * scale) return false;
+    if (component.h < 10 * scale && component.w > 400 * scale) return false;
     if (component.w < 18 * scale && component.h < 18 * scale) return false;
     if (component.w * component.h < 130 * scale * scale) return false;
     return true;
   });
 
-  let groups = mergeNearbyBoxes(filtered, width, height, 82 * scale);
+  let groups = mergeNearbyBoxes(filtered, width, height, mergeGap);
   groups = groups.map((group) => {
     let box = group;
     for (const maskBox of maskBoxes) {
-      const near = boxDistance(box, maskBox) <= 24 * scale;
-      const smallEnough = maskBox.w < 190 * scale || maskBox.h < 20 * scale;
+      const near = boxDistance(box, maskBox) <= textAttachGap;
+      const smallEnough = maskBox.w < textMaxWidth || maskBox.h < textMaxHeight;
       if (near && smallEnough) {
         box = unionBox(box, maskBox);
       }
     }
-    return expandBox(box, 10 * scale, width, height);
+    return expandBox(box, boxPad, width, height);
   });
 
   groups = mergeNearbyBoxes(groups, width, height, 10 * scale);
   groups = groups.filter((box) => {
-    if (box.w < 45 * scale || box.h < 35 * scale) return false;
+    if (box.w < 22 * scale || box.h < 24 * scale) return false;
+    if (box.w * box.h < 900 * scale * scale) return false;
     if (box.w < 8 * scale && box.h > 120 * scale) return false;
     if (box.h < 8 * scale && box.w > 120 * scale) return false;
     return true;
@@ -653,6 +755,58 @@ function findFigureBoxes(canvas, maskBoxes, scale) {
 
   groups.sort((a, b) => (a.y - b.y) || (a.x - b.x));
   return groups;
+}
+
+function findStudyRegions(canvas, pdfTextBoxes, scale) {
+  const detectionCanvas = cloneCanvas(canvas);
+  applyMasks(detectionCanvas.getContext('2d'), pdfTextBoxes);
+  const visualBoxes = findFigureBoxes(detectionCanvas, [], scale, {
+    mergeGap: 30,
+    textAttachGap: 0,
+    pad: 8,
+  });
+  const colorBoxes = findColorBoxes(canvas, scale);
+  const comicBoxes = visualBoxes.filter((box) => intersectsAny(box, colorBoxes));
+  const diagramBoxes = visualBoxes.filter((box) => !comicBoxes.includes(box));
+  return { diagramBoxes, comicBoxes, colorBoxes, visualBoxes };
+}
+
+function selectBoxesInRegions(boxes, includeBoxes, excludeBoxes = []) {
+  return boxes
+    .filter((box) => centerInsideAny(box, includeBoxes))
+    .filter((box) => !centerInsideAny(box, excludeBoxes))
+    .filter((box) => !overlapsAny(box, excludeBoxes, 0.12));
+}
+
+function isPlausibleTextGlyph(component, scale) {
+  const density = component.count / Math.max(1, component.w * component.h);
+  const ratio = component.h / Math.max(1, component.w);
+  const plausibleHeight = component.h >= 4 * scale && component.h <= 12 * scale;
+  const plausibleWidth = component.w >= 1 * scale && component.w <= 42 * scale;
+  const plausibleDensity = density >= 0.24 && density <= 1.0;
+  const plausibleRatio = ratio >= 0.22 && ratio <= 7.8;
+  if (!plausibleHeight || !plausibleWidth || !plausibleDensity || !plausibleRatio) return false;
+  if (component.h < 2 * scale && component.w > 9 * scale) return false;
+  return true;
+}
+
+function mergeGlyphBoxes(boxes, maxWidth, maxHeight, scale) {
+  let merged = mergeNearbyBoxes(boxes, maxWidth, maxHeight, Math.ceil(1.2 * scale));
+  merged = mergeNearbyBoxes(merged, maxWidth, maxHeight, Math.ceil(2.2 * scale));
+  return merged;
+}
+
+function findTextGlyphBoxesInRegions(canvas, includeBoxes, excludeBoxes, scale) {
+  const components = findGraphicComponents(canvas, scale);
+  const boxes = [];
+  for (const component of components) {
+    const box = normalizeBox(component, canvas.width, canvas.height);
+    if (!centerInsideAny(box, includeBoxes)) continue;
+    if (centerInsideAny(box, excludeBoxes) || overlapsAny(box, excludeBoxes, 0.12)) continue;
+    if (!isPlausibleTextGlyph(component, scale)) continue;
+    boxes.push(expandBox(component, 1.7 * scale, canvas.width, canvas.height));
+  }
+  return mergeGlyphBoxes(boxes, canvas.width, canvas.height, scale);
 }
 
 function cropCanvas(source, box) {
@@ -687,18 +841,6 @@ async function addFigurePage(pdfDoc, canvas, scale) {
   });
 }
 
-async function recognizeBoxes(worker, pngBuffer, width, height, scale, excludeBoxes = []) {
-  const boxes = [];
-  const pad = Math.ceil(3 * scale);
-  for (const psm of [PSM.AUTO, PSM.SPARSE_TEXT]) {
-    await worker.setParameters({ tessedit_pageseg_mode: psm });
-    const result = await worker.recognize(pngBuffer, {}, { tsv: true, box: true });
-    const tokens = parseTsvTokens(result.data.tsv, width, height, pad, excludeBoxes);
-    boxes.push(...selectImportantBoxes(tokens, 'ocr'));
-  }
-  return mergeNearbyBoxes(boxes, width, height, Math.ceil(1.5 * scale));
-}
-
 async function main() {
   const args = parseArgs(process.argv);
   const chapter = CHAPTERS[args.chapter];
@@ -707,7 +849,10 @@ async function main() {
 
   ensureDir(args.outDir);
   const previewDir = path.join(args.outDir, 'previews');
-  if (args.previews) ensureDir(previewDir);
+  if (args.previews) {
+    ensureDir(previewDir);
+    clearPngFiles(previewDir);
+  }
 
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const data = new Uint8Array(fs.readFileSync(input));
@@ -715,61 +860,77 @@ async function main() {
   const chapterPdf = await PDFDocument.create();
   const figuresPdf = await PDFDocument.create();
 
-  const worker = await createWorker('eng', 1, {
-    langPath: eng.langPath,
-    cachePath: path.resolve('.tesseract-cache'),
-    gzip: true,
-  });
-
   let figureCount = 0;
   console.log(`Input: ${input}`);
   console.log(`Chapter: ${chapter.title} (PDF pages ${chapter.startPage}-${chapter.endPage})`);
 
-  try {
-    for (let pdfPage = chapter.startPage; pdfPage <= chapter.endPage; pdfPage += 1) {
-      const page = await source.getPage(pdfPage);
-      const viewport = page.getViewport({ scale: args.scale });
-      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport }).promise;
+  for (let pdfPage = chapter.startPage; pdfPage <= chapter.endPage; pdfPage += 1) {
+    const page = await source.getPage(pdfPage);
+    const viewport = page.getViewport({ scale: args.scale });
+    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
 
-      const rendered = canvas.toBuffer('image/png');
-      const ocrBoxes = await recognizeBoxes(
-        worker,
-        rendered,
+    const pdfTextBoxes = await getPdfTextBoxes(
+      page,
+      viewport,
+      canvas.width,
+      canvas.height,
+      args.scale,
+      Math.ceil(2.4 * args.scale),
+    );
+    const { diagramBoxes, comicBoxes } = findStudyRegions(canvas, pdfTextBoxes.lineBoxes, args.scale);
+    const diagramTextRegions = diagramBoxes.map((box) => constrainBoxToPageColumn(
+      expandBoxXY(
+        box,
+        125 * args.scale,
+        30 * args.scale,
         canvas.width,
         canvas.height,
-        args.scale,
-        [],
-      );
-      const maskBoxes = mergeNearbyBoxes(ocrBoxes, canvas.width, canvas.height, Math.ceil(2 * args.scale));
-      applyMasks(ctx, maskBoxes);
+      ),
+      canvas.width,
+      canvas.height,
+      args.scale,
+    ));
+    const bodyBoxes = pdfTextBoxes.selectedBoxes
+      .filter((box) => !centerInsideAny(box, comicBoxes))
+      .filter((box) => !overlapsAny(box, comicBoxes, 0.12));
+    const diagramGlyphBoxes = findTextGlyphBoxesInRegions(canvas, diagramTextRegions, comicBoxes, args.scale);
+    const diagramPdfBoxes = selectBoxesInRegions(pdfTextBoxes.allBoxes, diagramTextRegions, comicBoxes);
+    const maskBoxes = mergeNearbyBoxes(
+      [...bodyBoxes, ...diagramGlyphBoxes, ...diagramPdfBoxes],
+      canvas.width,
+      canvas.height,
+      Math.ceil(0.9 * args.scale),
+    );
+    applyMasks(ctx, maskBoxes);
 
-      const pageWidth = viewport.width / args.scale;
-      const pageHeight = viewport.height / args.scale;
-      await addCanvasPage(chapterPdf, canvas, pageWidth, pageHeight);
+    const pageWidth = viewport.width / args.scale;
+    const pageHeight = viewport.height / args.scale;
+    await addCanvasPage(chapterPdf, canvas, pageWidth, pageHeight);
 
-      const figureBoxes = findFigureBoxes(canvas, maskBoxes, args.scale);
-      for (const box of figureBoxes) {
-        figureCount += 1;
-        const crop = cropCanvas(canvas, box);
-        await addFigurePage(figuresPdf, crop, args.scale);
-        if (args.previews) {
-          const previewName = `figure-${String(figureCount).padStart(2, '0')}-pdf-page-${pdfPage}.png`;
-          fs.writeFileSync(path.join(previewDir, previewName), crop.toBuffer('image/png'));
-        }
-      }
-
+    const figureBoxes = diagramTextRegions;
+    for (const box of figureBoxes) {
+      figureCount += 1;
+      const crop = cropCanvas(canvas, box);
+      await addFigurePage(figuresPdf, crop, args.scale);
       if (args.previews) {
-        fs.writeFileSync(path.join(previewDir, `page-${pdfPage}-masked.png`), canvas.toBuffer('image/png'));
+        const previewName = `figure-${String(figureCount).padStart(2, '0')}-pdf-page-${pdfPage}.png`;
+        fs.writeFileSync(path.join(previewDir, previewName), crop.toBuffer('image/png'));
       }
-
-      console.log(`Page ${pdfPage}: masked ${maskBoxes.length} key regions, extracted ${figureBoxes.length} figure regions`);
     }
-  } finally {
-    await worker.terminate();
+
+    if (args.previews) {
+      fs.writeFileSync(path.join(previewDir, `page-${pdfPage}-masked.png`), canvas.toBuffer('image/png'));
+    }
+
+    console.log(
+      `Page ${pdfPage}: masked ${bodyBoxes.length} body key regions + `
+      + `${diagramGlyphBoxes.length + diagramPdfBoxes.length} diagram text regions, `
+      + `protected ${comicBoxes.length} comic regions, extracted ${figureBoxes.length} figure regions`,
+    );
   }
 
   const chapterOut = path.join(args.outDir, `VMRA_2025_${chapter.slug}_selective_blanks_chapter.pdf`);
